@@ -16,6 +16,38 @@ const POSTER_MAX_DIM = 960
 // grandes van por sesión reanudable, en trozos de 5 MB.
 const SIMPLE_PUT_MAX = 4 * 1024 * 1024
 const CHUNK_SIZE = 5 * 1024 * 1024
+// Leer los metadatos del video no tiene límite por sí solo: con un video
+// en iCloud sin descargar (o muy pesado) el navegador nunca dispara
+// loadedmetadata ni error, y el botón se quedaba en «Subiendo…»
+// para siempre sin ningún mensaje. 20 s bastan en un archivo local.
+const METADATA_TIMEOUT_MS = 20_000
+// Cada petición de subida lleva su propio límite: sin él, una conexión
+// atascada deja el botón en «Subiendo…» para siempre. 180 s por trozo
+// de 5 MB cubren conexiones lentas (unos 230 kbps) sin abortar subidas
+// que sí avanzan.
+const UPLOAD_TIMEOUT_MS = 180_000
+const SESSION_TIMEOUT_MS = 30_000
+
+/** fetch con límite de tiempo: si vence, falla con mensaje claro. */
+async function fetchWithTimeout(
+  url: string,
+  init: RequestInit,
+  timeoutMs: number,
+  failMessage: string,
+): Promise<Response> {
+  const ctrl = new AbortController()
+  const timer = window.setTimeout(() => ctrl.abort(), timeoutMs)
+  try {
+    return await fetch(url, { ...init, signal: ctrl.signal })
+  } catch (e) {
+    if (e instanceof DOMException && e.name === 'AbortError') {
+      throw new Error(failMessage)
+    }
+    throw e
+  } finally {
+    window.clearTimeout(timer)
+  }
+}
 
 function sanitizeVideoFileName(name: string): string {
   const match = name.match(/\.([a-z0-9]+)$/i)
@@ -83,9 +115,23 @@ export async function extractPoster(file: File): Promise<{
     video.preload = 'auto'
     video.src = url
     await new Promise<void>((resolve, reject) => {
-      video.onloadedmetadata = () => resolve()
-      video.onerror = () =>
+      const timer = window.setTimeout(
+        () =>
+          reject(
+            new Error(
+              'No se pudo leer el video (tardó demasiado; descárgalo primero al teléfono e inténtalo de nuevo)',
+            ),
+          ),
+        METADATA_TIMEOUT_MS,
+      )
+      video.onloadedmetadata = () => {
+        window.clearTimeout(timer)
+        resolve()
+      }
+      video.onerror = () => {
+        window.clearTimeout(timer)
         reject(new Error('No se pudo leer ese video (formato no compatible)'))
+      }
     })
     if (!video.videoWidth || !video.videoHeight) {
       throw new Error('No se pudo leer ese video (formato no compatible)')
@@ -134,7 +180,7 @@ export async function uploadVideo(token: string, file: File): Promise<string> {
   const path = `${VIDEOS_DIR}/${filename}`
   const contentType = file.type || 'video/mp4'
   if (file.size <= SIMPLE_PUT_MAX) {
-    const res = await fetch(
+    const res = await fetchWithTimeout(
       `${GRAPH}/me/drive/special/approot:/${VIDEOS_DIR}/${encodeURIComponent(filename)}:/content`,
       {
         method: 'PUT',
@@ -144,13 +190,15 @@ export async function uploadVideo(token: string, file: File): Promise<string> {
         },
         body: file,
       },
+      UPLOAD_TIMEOUT_MS,
+      'OneDrive no respondió a tiempo al subir el video (revisa la conexión e inténtalo de nuevo)',
     )
     if (!res.ok)
       throw new Error(`OneDrive ${await graphError(res)} al subir el video`)
     return path
   }
   // Sesión reanudable: trozos de 5 MB (múltiplo de 320 KB, como pide Graph).
-  const sessionRes = await fetch(
+  const sessionRes = await fetchWithTimeout(
     `${GRAPH}/me/drive/special/approot:/${VIDEOS_DIR}/${encodeURIComponent(filename)}:/createUploadSession`,
     {
       method: 'POST',
@@ -165,6 +213,8 @@ export async function uploadVideo(token: string, file: File): Promise<string> {
         },
       }),
     },
+    SESSION_TIMEOUT_MS,
+    'OneDrive no respondió al preparar la subida del video (revisa la conexión e inténtalo de nuevo)',
   )
   if (!sessionRes.ok) {
     throw new Error(
@@ -179,14 +229,19 @@ export async function uploadVideo(token: string, file: File): Promise<string> {
   while (start < file.size) {
     const end = Math.min(start + CHUNK_SIZE, file.size)
     const chunk = file.slice(start, end)
-    const res = await fetch(session.uploadUrl, {
-      method: 'PUT',
-      headers: {
-        'Content-Length': String(chunk.size),
-        'Content-Range': `bytes ${start}-${end - 1}/${file.size}`,
+    const res = await fetchWithTimeout(
+      session.uploadUrl,
+      {
+        method: 'PUT',
+        headers: {
+          'Content-Length': String(chunk.size),
+          'Content-Range': `bytes ${start}-${end - 1}/${file.size}`,
+        },
+        body: chunk,
       },
-      body: chunk,
-    })
+      UPLOAD_TIMEOUT_MS,
+      'OneDrive no respondió a tiempo al subir el video (revisa la conexión e inténtalo de nuevo)',
+    )
     if (!res.ok && res.status !== 202) {
       throw new Error(
         `OneDrive ${await graphError(res)} al subir el video (trozo ${start}-${end})`,
