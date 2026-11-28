@@ -394,9 +394,6 @@ export default function App() {
       void cloudInitRef.current.then((ok) => {
         if (ok) setCloudReady(true)
         setCloudInitDone(true)
-        attachCloudSave(editor, () => getTokenSilent(SCOPES.files), () =>
-          setCloudReady(true),
-        )
         // Sondeo de la nube cada 3 min: trae la versión de OneDrive si
         // otro dispositivo guardó después (sin recargar la página).
         if (pollRef.current === null) {
@@ -407,9 +404,11 @@ export default function App() {
         }
         // Muse presente en el tablero, con sus movimientos de siempre.
         ensureMuseGif(editor)
-        // Si el tablero está vacío, dejamos dos tarjetas de ejemplo para
-        // mostrar que los objetos son datos vivos, no dibujos.
-        if (editor.getCurrentPageShapes().length === 0) {
+        // Tarjetas de ejemplo solo cuando no hay nube (primer uso sin
+        // conexión): si el tablero vino de OneDrive y está vacío, es
+        // porque la nube está vacía, y sembrarlas dispararía una subida
+        // del tablero casi vacío por encima del bueno.
+        if (!ok && editor.getCurrentPageShapes().length === 0) {
           const demo1: UniversalCardShapeProps = {
             w: 212,
             h: 120,
@@ -441,6 +440,12 @@ export default function App() {
             props: { ...demo2, ...fitCardSize(demo2) },
           })
         }
+        // El guardado automático se conecta DESPUÉS de sembrar el GIF y
+        // las tarjetas de ejemplo, para que esa siembra no dispare una
+        // subida del tablero casi vacío.
+        attachCloudSave(editor, () => getTokenSilent(SCOPES.files), () =>
+          setCloudReady(true),
+        )
         // Si la cuenta ya se resolvió antes de montar el editor, sincroniza ahora.
         if (!autoSyncedRef.current) {
           getAccount()
@@ -464,10 +469,29 @@ export default function App() {
     setCloudBusy(true)
     try {
       const token = await getToken(SCOPES.files)
-      await uploadBoardFile(token, editor)
-      setCloudReady(true)
-      setCloudMsg('✓ Guardado en OneDrive')
-      window.setTimeout(() => setCloudMsg(null), 6000)
+      const savedAt = await uploadBoardFile(token, editor)
+      if (savedAt) {
+        setCloudReady(true)
+        setCloudMsg('✓ Guardado en OneDrive')
+        window.setTimeout(() => setCloudMsg(null), 6000)
+        return
+      }
+      // La subida se rechazó por la protección contra borrados: el
+      // tablero local está casi vacío y en OneDrive hay un tablero con
+      // contenido. Solo se sube si el usuario lo confirma a propósito.
+      if (
+        window.confirm(
+          'Tu tablero en este dispositivo está casi vacío y en OneDrive hay un tablero con contenido. Si lo subes, el tablero de la nube se borra. ¿Subirlo de todos modos?',
+        )
+      ) {
+        await uploadBoardFile(token, editor, true)
+        setCloudReady(true)
+        setCloudMsg('✓ Guardado en OneDrive')
+        window.setTimeout(() => setCloudMsg(null), 6000)
+      } else {
+        setCloudMsg('No se subió el tablero vacío a OneDrive')
+        window.setTimeout(() => setCloudMsg(null), 6000)
+      }
     } catch (e) {
       const msg = e instanceof Error ? e.message : String(e)
       // Redirigir a Microsoft para autorizar no es un error: la página

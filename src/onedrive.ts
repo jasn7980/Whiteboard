@@ -54,6 +54,28 @@ function isDirty(): boolean {
   }
 }
 
+/** ¿El tablero local tiene contenido real (algo más que el GIF de Muse)? */
+function hasRealContent(editor: Editor): boolean {
+  return editor
+    .getCurrentPageShapes()
+    .some((s) => s.id !== MUSE_GIF_SHAPE_ID)
+}
+
+/**
+ * Tamaño en bytes del tablero en OneDrive (solo metadatos, sin bajar el
+ * contenido). null si el archivo aún no existe.
+ */
+async function cloudFileSize(token: string): Promise<number | null> {
+  const res = await fetchWithTimeout(
+    `${GRAPH}/me/drive/special/approot:/tablero.json`,
+    { headers: { Authorization: `Bearer ${token}` } },
+  )
+  if (res.status === 404) return null
+  if (!res.ok) throw new Error(await graphError(res))
+  const meta = (await res.json()) as { size?: number }
+  return typeof meta.size === 'number' ? meta.size : null
+}
+
 async function fetchWithTimeout(
   url: string,
   init: RequestInit,
@@ -95,10 +117,13 @@ export async function downloadBoardFile(
 
 /** La subida real del tablero (un intento, con un reintento si OneDrive
  *  responde 409: ese error es el bloqueo por otra escritura en curso
- *  sobre el mismo archivo y suele bastar con esperar un momento). */
+ *  sobre el mismo archivo y suele bastar con esperar un momento).
+ *  Devuelve la fecha guardada, o '' si la subida se rechazó por la
+ *  protección contra borrados (ver abajo). */
 async function uploadBoardFileNow(
   token: string,
   editor: Editor,
+  force = false,
 ): Promise<string> {
   const savedAt = new Date().toISOString()
   const file: CloudBoardFile = {
@@ -109,6 +134,25 @@ async function uploadBoardFileNow(
     // así que no se duplica entre dispositivos.
     snapshot: editor.getSnapshot().document,
   }
+  const payload = JSON.stringify(file)
+  // Protección contra borrados (27 nov 2026): un tablero casi vacío
+  // —vacío, solo el GIF o solo las tarjetas de ejemplo— jamás debe
+  // pisar en OneDrive un tablero con contenido real. Si la nube tiene
+  // un archivo mucho más grande que lo que subiríamos, no se sube
+  // nada y se devuelve la fecha ya conocida (lo pendiente queda
+  // marcado, para que el sondeo avise en vez de cargar solo la nube).
+  // Con force=true (solo desde ⇧ Nube con confirmación del usuario)
+  // se sube de todos modos.
+  if (!force && payload.length < 100 * 1024) {
+    try {
+      const cloudSize = await cloudFileSize(token)
+      if (cloudSize !== null && cloudSize > 100 * 1024) {
+        return getMarker() ?? ''
+      }
+    } catch {
+      // Si no se pudo consultar la nube, se sube como siempre.
+    }
+  }
   for (let attempt = 0; attempt < 2; attempt++) {
     const res = await fetchWithTimeout(`${GRAPH}${BOARD_PATH}`, {
       method: 'PUT',
@@ -116,7 +160,7 @@ async function uploadBoardFileNow(
         Authorization: `Bearer ${token}`,
         'Content-Type': 'application/json',
       },
-      body: JSON.stringify(file),
+      body: payload,
     })
     if (res.ok) {
       setMarker(savedAt)
@@ -136,7 +180,11 @@ async function uploadBoardFileNow(
 }
 
 /**
- * Sube el tablero actual a OneDrive. Devuelve la fecha guardada.
+ * Sube el tablero actual a OneDrive. Devuelve la fecha guardada, o ''
+ * si la subida se rechazó por la protección contra borrados (tablero
+ * casi vacío frente a una nube con contenido real). Con force=true se
+ * sube aunque la protección lo rechazaría (solo con confirmación del
+ * usuario en ⇧ Nube).
  * Las subidas van en serie (una sola cadena para toda la app): el
  * guardado automático y el manual a ⇧ Nube ya no pueden chocar con
  * dos PUT al mismo archivo a la vez, que es lo que OneDrive
@@ -146,8 +194,9 @@ let uploadChain: Promise<string> = Promise.resolve('')
 export async function uploadBoardFile(
   token: string,
   editor: Editor,
+  force = false,
 ): Promise<string> {
-  const run = uploadChain.then(() => uploadBoardFileNow(token, editor))
+  const run = uploadChain.then(() => uploadBoardFileNow(token, editor, force))
   // Que la cadena no se rompa si esta subida falla: la siguiente
   // sigue intentándolo.
   uploadChain = run.catch(() => '')
@@ -161,12 +210,16 @@ export async function uploadBoardFile(
  *
  * Reglas (el último en guardar gana, pero el trabajo del dispositivo
  * que tienes en la mano nunca se borra en silencio al abrir):
- * - Hay cambios locales sin subir (se cerró antes de guardar) → se sube
- *   el tablero local, sin descargar nada.
+ * - Hay cambios locales sin subir (se cerró antes de guardar) y el
+ *   tablero local tiene contenido real → se sube el tablero local,
+ *   sin descargar nada. Si el tablero local está vacío, lo pendiente
+ *   se descarta y se carga la nube: subir un tablero vacío borraría
+ *   el tablero bueno (27 nov 2026).
  * - No hay nube → el tablero local con contenido real se sube como
  *   semilla (si está vacío, no se sube nada).
  * - Hay nube y este dispositivo ya sincronizó → si la nube es más
- *   nueva, se carga.
+ *   nueva, se carga; si el tablero local está vacío, se carga aunque
+ *   no sea más nueva (no hay trabajo local que proteger).
  * - Hay nube y este dispositivo nunca sincronizó → si el tablero local
  *   tiene contenido real, se sube el local (protege el tablero de la
  *   Chromebook frente a una semilla de otro dispositivo); si está
@@ -180,16 +233,21 @@ export async function initCloudBoard(
   try {
     const token = await getFilesTokenSilent()
     if (!token) return false
+    const localHasContent = hasRealContent(editor)
     if (isDirty()) {
-      await uploadBoardFile(token, editor)
-      return true
+      if (localHasContent) {
+        await uploadBoardFile(token, editor)
+        return true
+      }
+      // Cambios pendientes de un tablero local vacío (p. ej. una vista
+      // vieja que quedó vacía tras un borrado): subirlo borraría el
+      // tablero bueno de la nube. Se descarta lo pendiente y se sigue
+      // con la lógica normal, que carga la nube.
+      clearDirty()
     }
     const cloud = await downloadBoardFile(token)
-    const hasRealContent = editor
-      .getCurrentPageShapes()
-      .some((s) => s.id !== MUSE_GIF_SHAPE_ID)
     if (!cloud) {
-      if (hasRealContent) {
+      if (localHasContent) {
         await uploadBoardFile(token, editor)
         return true
       }
@@ -197,13 +255,15 @@ export async function initCloudBoard(
     }
     const marker = getMarker()
     if (marker) {
-      if (cloud.savedAt > marker) {
+      // Si el tablero local está vacío no hay trabajo que proteger:
+      // se carga la nube aunque no sea más nueva que el marcador.
+      if (!localHasContent || cloud.savedAt > marker) {
         editor.loadSnapshot(cloud.snapshot)
         setMarker(cloud.savedAt)
       }
       return true
     }
-    if (!hasRealContent) {
+    if (!localHasContent) {
       editor.loadSnapshot(cloud.snapshot)
       setMarker(cloud.savedAt)
       return true
