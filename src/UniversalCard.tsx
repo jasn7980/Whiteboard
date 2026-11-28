@@ -114,6 +114,41 @@ function stopGesture(e: { stopPropagation: () => void }) {
   e.stopPropagation()
 }
 
+// Las ligas dentro del cuerpo se muestran como enlaces que se pueden
+// abrir (27 nov 2026: la liga del documento de trails no se podía abrir
+// desde la tarjeta porque el cuerpo era solo texto y, fuera de edición,
+// la tarjeta no recibe gestos). El enlace mismo sí recibe el gesto y lo
+// detiene, como los botones: el resto de la tarjeta sigue sirviendo
+// para arrastrarla.
+const URL_RE = /(https?:\/\/[^\s]+)/g
+
+function renderBodyWithLinks(body: string) {
+  return body.split(URL_RE).map((part, i) => {
+    if (!/^https?:\/\//.test(part)) return part
+    const tail = part.match(/([.,;:!?)]+)$/)
+    const url = tail ? part.slice(0, -tail[0].length) : part
+    return (
+      <span key={i}>
+        <a
+          href={url}
+          target="_blank"
+          rel="noreferrer"
+          onPointerDown={stopGesture}
+          style={{
+            color: '#1565c0',
+            textDecoration: 'underline',
+            pointerEvents: 'all',
+            wordBreak: 'break-all',
+          }}
+        >
+          {url}
+        </a>
+        {tail ? tail[0] : ''}
+      </span>
+    )
+  })
+}
+
 function UniversalCardComponent({ shape }: { shape: UniversalCardShape }) {
   const editor = useEditor()
   const isEditing = useIsEditing(shape.id)
@@ -403,7 +438,16 @@ function UniversalCardComponent({ shape }: { shape: UniversalCardShape }) {
           }}
         />
       ) : body ? (
-        <div style={{ fontSize: 13, color: '#444' }}>{body}</div>
+        <div
+          style={{
+            fontSize: 13,
+            color: '#444',
+            whiteSpace: 'pre-wrap',
+            wordBreak: 'break-word',
+          }}
+        >
+          {renderBodyWithLinks(body)}
+        </div>
       ) : null}
 
       {kind === 'cita' && !isEditing ? (
